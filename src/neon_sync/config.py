@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     api_port: int = 8000
     # Relative links work on localhost, custom domains, and HTTPS reverse proxies.
     artifact_base_url: str = ""
+    basic_auth_username: str | None = None
+    basic_auth_password: str | None = None
 
     # Security & Safe Egress Proxy
     egress_proxy_url: str | None = None

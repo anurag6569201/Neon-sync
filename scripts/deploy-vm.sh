@@ -18,6 +18,12 @@ if ! grep -Eq '^CLOUDFLARE_TUNNEL_TOKEN=[^[:space:]]+' .env; then
   exit 1
 fi
 
+if ! grep -Eq '^NEON_SYNC_BASIC_AUTH_USERNAME=[^[:space:]]+' .env ||
+   ! grep -Eq '^NEON_SYNC_BASIC_AUTH_PASSWORD=.{24,}$' .env; then
+  echo "ERROR: Set NEON_SYNC_BASIC_AUTH_USERNAME and a 24+ character NEON_SYNC_BASIC_AUTH_PASSWORD in .env."
+  exit 1
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "Installing Docker Engine + Compose plugin..."
   curl -fsSL https://get.docker.com | sh

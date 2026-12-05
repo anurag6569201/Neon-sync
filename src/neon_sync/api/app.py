@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import re
+import secrets
 import sys
 import time
 import uuid
@@ -181,6 +184,46 @@ class NeonSyncWhiteLabelMiddleware:
         await self.app(scope, receive, _send_wrapper)
 
 
+class NeonSyncBasicAuthMiddleware:
+    """Protect a personal deployment with browser HTTP Basic authentication."""
+
+    def __init__(self, app: ASGIApp, username: str, password: str) -> None:
+        self.app = app
+        self.expected = f"{username}:{password}".encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("path") == "/v1/health":
+            await self.app(scope, receive, send)
+            return
+
+        auth_headers = [
+            value for key, value in scope.get("headers", []) if key.lower() == b"authorization"
+        ]
+        authorized = False
+        if len(auth_headers) == 1:
+            scheme, _, encoded = auth_headers[0].partition(b" ")
+            if scheme.lower() == b"basic" and encoded:
+                try:
+                    supplied = base64.b64decode(encoded, validate=True)
+                    authorized = secrets.compare_digest(supplied, self.expected)
+                except (ValueError, binascii.Error):
+                    pass
+        if authorized:
+            await self.app(scope, receive, send)
+            return
+
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"www-authenticate", b'Basic realm="Neon Sync", charset="UTF-8"'),
+                (b"cache-control", b"no-store"),
+                (b"content-type", b"text/plain; charset=utf-8"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": b"Authentication required."})
+
+
 def build_default_registry(settings: Settings) -> EngineRegistry:
     """Register all internal extraction & media mastering adapters."""
     registry = EngineRegistry()
@@ -249,6 +292,16 @@ def create_app(
     )
     app.state.container = container
     app.add_middleware(NeonSyncWhiteLabelMiddleware)
+    if cfg.basic_auth_username or cfg.basic_auth_password:
+        if not cfg.basic_auth_username or not cfg.basic_auth_password:
+            raise ValueError("Both basic auth username and password are required")
+        if ":" in cfg.basic_auth_username or len(cfg.basic_auth_password) < 24:
+            raise ValueError("Basic auth needs a username without ':' and a 24+ character password")
+        app.add_middleware(
+            NeonSyncBasicAuthMiddleware,
+            username=cfg.basic_auth_username,
+            password=cfg.basic_auth_password,
+        )
     app.include_router(v1_router, prefix="/v1")
     app.include_router(stream_router, prefix="/v1")
     if _STATIC_DIR.is_dir():

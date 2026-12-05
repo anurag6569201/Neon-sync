@@ -16,7 +16,7 @@ Oracle says a Free Tier card [will not be charged unless you upgrade](https://do
 
 A stable public hostname such as `sync.example.com` requires a domain already added to Cloudflare. The tunnel and Cloudflare Free plan can be free; the domain registration itself is not included. [Cloudflare's tunnel instructions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) require a domain for a published application.
 
-Cloudflare [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) provide a temporary `trycloudflare.com` URL without a domain, but the hostname changes and uptime is not guaranteed. They are suitable for testing, not this persistent deployment. Cloudflare Zero Trust Free onboarding may also ask for payment details, even though [Cloudflare says the Free plan is not charged](https://developers.cloudflare.com/cloudflare-one/setup/).
+Cloudflare [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) provide a temporary `trycloudflare.com` URL without a domain, but the hostname changes and uptime is not guaranteed. They are suitable for testing, not this persistent deployment. For this account, Cloudflare Zero Trust Free checkout showed `$0/month` but required authorizing charges for usage above free limits on a saved card. **Do not activate Zero Trust or accept that authorization for a strict no-charge setup.** This deployment uses Neon Sync's own password gate instead.
 
 ## Create the VM
 
@@ -24,15 +24,16 @@ In the Oracle console, choose **Compute → Instances → Create instance** in y
 
 If the A1 shape is unavailable or Oracle reports **Out of capacity**, wait and retry in another availability domain in the home region, if one exists. Waiting does not cost anything. Do not upgrade your account or switch to a paid shape to get capacity. The 1 GB E2 Micro free shape is too small for this Docker stack.
 
+On 5 December 2026, this account's Hyderabad home region offered only AD-1. Oracle rejected both 1 OCPU / 6 GB and 1 OCPU / 4 GB A1 attempts as out of capacity. The instance and boot-volume lists were empty afterward. Retry the same Always Free shape later; no larger paid shape is needed.
+
 ## Create a Cloudflare Tunnel
 
-1. In Cloudflare, open **Networking → Tunnels → Create a tunnel**. Create a remotely managed `cloudflared` tunnel and copy its token. Treat the token as a password.
-2. For a personal instance, create a **Cloudflare Access self-hosted application** for `sync.yourdomain.com` with an **Allow → Emails** policy limited to your email address *before* publishing the route. Check that the selected Access plan is **Free**. The app is otherwise available to anyone who knows its URL.
-3. In the tunnel's **Routes** tab, add a **Published application** route for `sync.yourdomain.com`. Set the service URL to `http://api:8000` (the Docker service name, not `localhost`).
+1. In Cloudflare, open **Networking → Tunnels → Create a tunnel**. Create a remotely managed `cloudflared` tunnel and copy its token. Treat the token as a password. If this sends you to a checkout that authorizes possible charges, stop.
+2. In the tunnel's **Routes** tab, add a **Published application** route for `sync.prcheck.dev`. Set the service URL to `http://api:8000` (the Docker service name, not `localhost`). The route will have no healthy connector until the VM deploys; the application password gate must be enabled before starting the connector.
 
 ## Deploy on the VM
 
-The deployment changes in this working tree must be committed and pushed before `git clone` on the VM can see them. SSH into the VM, then run:
+SSH into the VM, then run:
 
 ```bash
 git clone https://github.com/anurag6569201/Neon-sync.git neon-sync
@@ -42,13 +43,13 @@ chmod 600 .env
 nano .env
 ```
 
-Set `CLOUDFLARE_TUNNEL_TOKEN` in `.env`. Keep the R2 settings empty; local artifact storage is already included on the VM. The Compose overlay sets the production API settings, so you do not need to change the development defaults in `.env`.
+Set `CLOUDFLARE_TUNNEL_TOKEN` and `NEON_SYNC_BASIC_AUTH_USERNAME` in `.env`. Generate a unique password with `openssl rand -hex 24` and put it in `NEON_SYNC_BASIC_AUTH_PASSWORD`. Save the password in your password manager. Do not paste either secret into chat or commit `.env`. The browser will ask for this username and password when you open Neon Sync. Keep the R2 settings empty; local artifact storage is already included on the VM. The Compose overlay sets the production API settings, so you do not need to change the development defaults in `.env`.
 
 ```bash
 ./scripts/deploy-vm.sh
 ```
 
-The script checks the API on the VM's loopback address. Then verify that the tunnel shows **Healthy** in Cloudflare and that `https://sync.yourdomain.com/v1/health` loads after your Access login. A local API health check alone does not verify the public route.
+The script checks the API on the VM's loopback address. Then verify that the tunnel shows **Healthy** in Cloudflare, that `https://sync.prcheck.dev/v1/health` loads, and that `https://sync.prcheck.dev/` asks for your username and password. A local API health check alone does not verify the public route.
 
 To update later:
 
