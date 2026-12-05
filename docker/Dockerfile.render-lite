@@ -1,0 +1,27 @@
+# Small, single-service Render deployment. Files and job history are ephemeral.
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DENO_INSTALL=/usr/local \
+    PATH="/usr/local/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl unzip ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
+
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN pip install --no-cache-dir ".[webpage]" "yt-dlp[default,curl-cffi]" gallery-dl
+
+RUN groupadd -g 10001 neonsync \
+    && useradd -u 10001 -g 10001 -s /usr/sbin/nologin -M neonsync \
+    && mkdir -p /tmp/neon-sync/scratch /tmp/neon-sync/artifacts \
+    && chown -R neonsync:neonsync /tmp/neon-sync /app
+
+USER 10001:10001
+EXPOSE 10000
+CMD ["python", "-m", "neon_sync.api.app"]

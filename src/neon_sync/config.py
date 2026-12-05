@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     artifact_base_url: str = ""
     basic_auth_username: str | None = None
     basic_auth_password: str | None = None
+    enable_stream_routes: bool = True
 
     # Security & Safe Egress Proxy
     egress_proxy_url: str | None = None

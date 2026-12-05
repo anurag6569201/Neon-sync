@@ -48,3 +48,24 @@ def test_basic_auth_rejects_incomplete_or_weak_configuration(tmp_path):
                 basic_auth_username=username,
                 basic_auth_password=password,
             ))
+
+
+@pytest.mark.asyncio
+async def test_lite_profile_disables_live_routes_and_reports_limit(tmp_path):
+    app = create_app(Settings(
+        _env_file=None,
+        storage_dir=tmp_path / "artifacts",
+        job_db_path=None,
+        enable_stream_routes=False,
+        max_job_bytes=20 * 1024 * 1024,
+    ))
+    assert not any(getattr(route, "path", "").startswith("/v1/stream/") for route in app.routes)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        response = await client.get("/v1/capabilities")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["limits"]["max_file_bytes"] == 20 * 1024 * 1024
+    assert data["limits"]["live_streaming"] is False
+    assert next(c for c in data["capabilities"] if c["id"] == "neon-adaptive-streams")["status"] == "standby"

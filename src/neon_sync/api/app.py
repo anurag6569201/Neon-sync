@@ -303,7 +303,8 @@ def create_app(
             password=cfg.basic_auth_password,
         )
     app.include_router(v1_router, prefix="/v1")
-    app.include_router(stream_router, prefix="/v1")
+    if cfg.enable_stream_routes:
+        app.include_router(stream_router, prefix="/v1")
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 

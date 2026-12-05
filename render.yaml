@@ -1,0 +1,51 @@
+# One free, on-demand personal service. No paid disks, databases, or workers.
+services:
+  - type: web
+    name: neon-sync-lite
+    runtime: docker
+    plan: free
+    dockerfilePath: ./docker/Dockerfile.render-lite
+    dockerContext: .
+    healthCheckPath: /v1/health
+    autoDeployTrigger: off
+    envVars:
+      - key: NEON_SYNC_ENVIRONMENT
+        value: production
+      - key: NEON_SYNC_API_HOST
+        value: "0.0.0.0"
+      - key: NEON_SYNC_API_PORT
+        value: "10000"
+      - key: NEON_SYNC_BASIC_AUTH_USERNAME
+        value: neon
+      - key: NEON_SYNC_BASIC_AUTH_PASSWORD
+        sync: false
+      - key: NEON_SYNC_ALLOW_PRIVATE_ADDRESSES
+        value: "false"
+      - key: NEON_SYNC_ENABLE_BROWSER_FALLBACK
+        value: "false"
+      - key: NEON_SYNC_ENABLE_STREAM_ROUTES
+        value: "false"
+      - key: NEON_SYNC_SCRATCH_DIR
+        value: /tmp/neon-sync/scratch
+      - key: NEON_SYNC_STORAGE_DIR
+        value: /tmp/neon-sync/artifacts
+      - key: NEON_SYNC_MIN_FREE_DISK_BYTES
+        value: "67108864"
+      - key: NEON_SYNC_MAX_JOB_BYTES
+        value: "20971520"
+      - key: NEON_SYNC_ARTIFACT_TTL_SECONDS
+        value: "900"
+      - key: NEON_SYNC_MAX_PLAYLIST_ITEMS
+        value: "1"
+      - key: NEON_SYNC_MAX_GALLERY_ITEMS
+        value: "1"
+      - key: NEON_SYNC_MAX_CONCURRENT_DOWNLOADS
+        value: "1"
+      - key: NEON_SYNC_MAX_PENDING_JOBS
+        value: "2"
+      - key: NEON_SYNC_RATE_LIMIT_DOWNLOADS_PER_HOUR
+        value: "5"
+      - key: NEON_SYNC_DOWNLOAD_TIMEOUT_SECONDS
+        value: "180"
+      - key: NEON_SYNC_FFMPEG_TIMEOUT_SECONDS
+        value: "90"

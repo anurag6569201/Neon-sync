@@ -703,7 +703,7 @@
     }
 
     const ct = probe.content_type || "unknown";
-    const isLive = Boolean(probe.is_live || ct === "livestream");
+    const isLive = Boolean(probe.is_live || ct === "livestream") && state.capabilities?.limits?.live_streaming !== false;
     const duration = probe.duration_seconds || null;
     const formats = probe.available_formats || [];
 
@@ -778,7 +778,7 @@
     const videoTiers = Array.from(tierMap.values()).sort((a, b) => (b.height || 0) - (a.height || 0));
     const hasVideo = videoFormats.length > 0 || ct === "video" || isLive;
     const hasAudio = audioFormats.length > 0 || ct === "audio" || (ct === "video" && videoFormats.length === 0);
-    const canStreamLive = isLive || canStreamVideo || canStreamAudio;
+    const canStreamLive = (isLive || canStreamVideo || canStreamAudio) && state.capabilities?.limits?.live_streaming !== false;
     const liveMode = (!canStreamVideo && canStreamAudio) || ct === "audio" ? "audio" : "video";
 
     const audioSummary = hasAudio ? {

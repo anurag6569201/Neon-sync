@@ -115,6 +115,11 @@ async def runtime_capabilities(request: Request) -> dict:
     """Describe actual runtime coverage and limits without requiring an account."""
     c = _container(request)
     capabilities = build_public_capabilities(c.registry.list_manifests())
+    if not c.settings.enable_stream_routes:
+        capabilities = [
+            cap.model_copy(update={"status": "standby"}) if cap.id == "neon-adaptive-streams" else cap
+            for cap in capabilities
+        ]
     ready_count = sum(cap.status == "operational" for cap in capabilities)
     return {
         "status": "ready" if ready_count == len(capabilities) else (
@@ -130,6 +135,7 @@ async def runtime_capabilities(request: Request) -> dict:
             "playlist_items": c.settings.max_playlist_items,
             "gallery_items": c.settings.max_gallery_items,
             "live_duration_seconds": c.settings.max_livestream_duration_seconds,
+            "live_streaming": c.settings.enable_stream_routes,
         },
         "support_note": (
             "No Neon Sync account or paid plan is required. Available features depend on "
