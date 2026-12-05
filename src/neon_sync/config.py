@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     s3_key_prefix: str = "neon-sync/artifacts/"
 
     # Cloudflare Cloud Stack (R2 Storage & Turnstile Bot Protection)
+    cf_account_id: str | None = None
     cf_r2_bucket: str | None = None
     cf_r2_access_key_id: str | None = None
     cf_r2_secret_access_key: str | None = None

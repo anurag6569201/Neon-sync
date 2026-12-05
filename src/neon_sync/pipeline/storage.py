@@ -223,6 +223,7 @@ class S3ArtifactStorage:
         if not bucket:
             raise ValueError("s3_bucket or cf_r2_bucket must be configured for S3ArtifactStorage")
         import boto3
+        from botocore.config import Config as BotoConfig
 
         endpoint = settings.s3_endpoint_url
         if not endpoint and settings.cf_r2_bucket and settings.cf_account_id:
@@ -232,6 +233,13 @@ class S3ArtifactStorage:
             "endpoint_url": endpoint,
             "region_name": settings.s3_region,
         }
+        if settings.egress_proxy_url:
+            client_kwargs["config"] = BotoConfig(
+                proxies={
+                    "http": settings.egress_proxy_url,
+                    "https": settings.egress_proxy_url,
+                }
+            )
         if settings.cf_r2_access_key_id and settings.cf_r2_secret_access_key:
             client_kwargs["aws_access_key_id"] = settings.cf_r2_access_key_id
             client_kwargs["aws_secret_access_key"] = settings.cf_r2_secret_access_key
