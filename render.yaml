@@ -1,4 +1,4 @@
-# One free, on-demand personal service. No paid disks, databases, or workers.
+# One free, on-demand public service. No paid disks, databases, or workers.
 services:
   - type: web
     name: neon-sync-lite
@@ -16,9 +16,9 @@ services:
       - key: NEON_SYNC_API_PORT
         value: "10000"
       - key: NEON_SYNC_BASIC_AUTH_USERNAME
-        value: neon
+        value: ""
       - key: NEON_SYNC_BASIC_AUTH_PASSWORD
-        sync: false
+        value: ""
       - key: NEON_SYNC_ALLOW_PRIVATE_ADDRESSES
         value: "false"
       - key: NEON_SYNC_ENABLE_BROWSER_FALLBACK
