@@ -19,6 +19,7 @@ from urllib.parse import quote, urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -301,6 +302,15 @@ def create_app(
             NeonSyncBasicAuthMiddleware,
             username=cfg.basic_auth_username,
             password=cfg.basic_auth_password,
+        )
+    is_loopback = cfg.api_host in {"127.0.0.1", "localhost", "::1"}
+    if cfg.allow_extension_origins and (is_loopback or cfg.environment == "development"):
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origin_regex=r"^(chrome|moz)-extension://[a-z0-9-]+$",
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
         )
     app.include_router(v1_router, prefix="/v1")
     if cfg.enable_stream_routes:

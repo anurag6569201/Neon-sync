@@ -47,6 +47,7 @@ from neon_sync.security import (
     find_binary,
     run_safe_subprocess,
     sanitize_filename,
+    sanitize_request_headers,
 )
 
 from .base import AdapterError, DownloadArtifact, ExtractorAdapter, ProgressCallback, UrlContext
@@ -238,6 +239,7 @@ class NM3u8DlReAdapter(ExtractorAdapter):
         save_name: str,
         *,
         is_live: bool = False,
+        request_headers: dict[str, str] | None = None,
     ) -> list[str]:
         argv = [
             self._exe(),
@@ -257,6 +259,8 @@ class NM3u8DlReAdapter(ExtractorAdapter):
             "-M",
             "format=mp4",
         ]
+        for h_key, h_val in sanitize_request_headers(request_headers, strict=False).items():
+            argv.extend(["-H", f"{h_key}: {h_val}"])
         if is_live:
             limit = self._settings.max_livestream_duration_seconds
             h, rem = divmod(limit, 3600)
@@ -274,11 +278,15 @@ class NM3u8DlReAdapter(ExtractorAdapter):
         cancel_token: CancellationToken | None = None,
     ) -> NormalizedMediaOutput:
         t0 = time.monotonic()
+        merged_headers = sanitize_request_headers(
+            {**ctx.request_headers, **options.request_headers}, strict=False
+        )
         async with httpx.AsyncClient(
             proxy=self._settings.egress_proxy_url,
             follow_redirects=True,
             max_redirects=self._settings.max_redirects,
             timeout=httpx.Timeout(float(options.timeout_seconds), connect=10.0),
+            headers=merged_headers or None,
         ) as client:
             try:
                 resp = await client.get(ctx.url)
@@ -336,7 +344,14 @@ class NM3u8DlReAdapter(ExtractorAdapter):
             )
         plan.output_dir.mkdir(parents=True, exist_ok=True)
         save_name = f"stream_{uuid.uuid4().hex[:12]}"
-        argv = self.build_download_argv(ctx.url, plan.output_dir, save_name)
+        merged_headers = {**ctx.request_headers, **plan.request_headers}
+        argv = self.build_download_argv(
+            ctx.url,
+            plan.output_dir,
+            save_name,
+            is_live=(plan.livestream_max_duration is not None),
+            request_headers=merged_headers,
+        )
 
         try:
             res = await run_safe_subprocess(

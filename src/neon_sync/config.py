@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     basic_auth_username: str | None = None
     basic_auth_password: str | None = None
     enable_stream_routes: bool = True
+    allow_extension_origins: bool = True
 
     # Security & Safe Egress Proxy
     egress_proxy_url: str | None = None

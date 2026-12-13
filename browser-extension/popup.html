@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Neon Sync — Video Companion</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icons/icon-48.png" alt="Neon Sync" class="brand-icon" />
+      <div>
+        <div class="brand-title">Neon Sync</div>
+        <div class="brand-sub">Video Companion</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="server-pill" class="pill pill-checking" title="Local Neon Sync server status">Checking…</span>
+      <button id="settings-toggle" class="icon-btn" title="Server & Auth Settings" aria-label="Settings">⚙</button>
+    </div>
+  </header>
+
+  <section id="settings-panel" class="settings-panel hidden">
+    <div class="field">
+      <label for="cfg-server-url">Local Neon Sync URL</label>
+      <input id="cfg-server-url" type="url" placeholder="http://127.0.0.1:8000" />
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="cfg-auth-user">Basic Auth User (optional)</label>
+        <input id="cfg-auth-user" type="text" autocomplete="off" placeholder="username" />
+      </div>
+      <div class="field">
+        <label for="cfg-auth-pass">Basic Auth Password</label>
+        <input id="cfg-auth-pass" type="password" autocomplete="off" placeholder="password" />
+      </div>
+    </div>
+    <div class="settings-footer">
+      <button id="save-settings-btn" class="btn btn-primary btn-sm">Save &amp; Reconnect</button>
+      <button id="open-studio-btn" class="btn btn-ghost btn-sm">Open Studio ↗</button>
+    </div>
+  </section>
+
+  <main class="content">
+    <div id="drm-banner" class="banner banner-drm hidden">
+      <div class="banner-title">DRM-Protected Platform Skipped</div>
+      <div id="drm-reason" class="banner-desc">
+        This page uses DRM protection. Neon Sync strictly skips DRM-protected streaming services.
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <section id="controls-bar" class="controls-bar">
+      <div class="select-group">
+        <label for="quality-select">Quality</label>
+        <select id="quality-select">
+          <option value="best">Best Video</option>
+          <option value="1080">1080p HD</option>
+          <option value="720">720p HD</option>
+          <option value="480">480p SD</option>
+          <option value="audio_mp3">Audio Only (MP3)</option>
+        </select>
+      </div>
+      <div class="select-group">
+        <label for="container-select">Format</label>
+        <select id="container-select">
+          <option value="mp4">MP4</option>
+          <option value="mkv">MKV</option>
+          <option value="auto">Auto</option>
+        </select>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <span>Detected Streams <span id="stream-count" class="count-badge">0</span></span>
+        <button id="clear-btn" class="link-btn">Clear</button>
+      </div>
+      <div id="stream-list" class="stream-list">
+        <div class="empty-state">
+          Start playing a video on this tab to detect HLS, DASH, iframe, or direct video streams.
+        </div>
+      </div>
+    </section>
+
+    <section class="quick-actions">
+      <button id="send-page-btn" class="btn btn-secondary">
+        Send Current Page URL to Neon Sync
+      </button>
+      <button id="record-btn" class="btn btn-outline hidden">
+        ● Record Playing Video (Live Fallback)
+      </button>
+    </section>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -14,7 +14,12 @@ from typing import Any
 from neon_sync.adapters import AdapterError
 from neon_sync.config import Settings
 from neon_sync.models import DownloadRequest, JobRecord, JobStatus, ProgressEvent
-from neon_sync.security import CancellationToken, SubprocessCancelledError, UrlValidationError
+from neon_sync.security import (
+    CancellationToken,
+    SubprocessCancelledError,
+    UrlValidationError,
+    redact_sensitive_headers,
+)
 
 from .job_store import TERMINAL_STATUSES, InMemoryJobStore, JobStore
 from .orchestrator import ExtractionOrchestrator
@@ -159,10 +164,17 @@ class JobManager:
         self.ensure_capacity()
 
         job_id = f"job_{uuid.uuid4().hex[:16]}"
+        stored_request = (
+            request.model_copy(
+                update={"request_headers": redact_sensitive_headers(request.request_headers)}
+            )
+            if request.request_headers
+            else request
+        )
         record = JobRecord(
             job_id=job_id,
             url=request.url,
-            request=request,
+            request=stored_request,
             status=JobStatus.QUEUED,
             progress=ProgressEvent(
                 job_id=job_id,

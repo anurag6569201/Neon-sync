@@ -47,10 +47,59 @@ from neon_sync.models import (
     SupportedDomains,
     ThumbnailInfo,
 )
-from neon_sync.security import CancellationToken, validate_and_canonicalize_url
+from neon_sync.security import (
+    CancellationToken,
+    sanitize_request_headers,
+    validate_and_canonicalize_url,
+)
 from neon_sync.security.url_validator import UrlValidationError
 
 from .base import AdapterError, DownloadArtifact, ExtractorAdapter, ProgressCallback, UrlContext
+
+# DRM-protected subscription streaming platforms strictly skipped by Neon Sync
+DRM_PLATFORM_DOMAINS: frozenset[str] = frozenset(
+    {
+        "netflix.com",
+        "disneyplus.com",
+        "primevideo.com",
+        "max.com",
+        "hbomax.com",
+        "hulu.com",
+        "tv.apple.com",
+        "peacocktv.com",
+        "paramountplus.com",
+        "hotstar.com",
+        "jiocinema.com",
+        "sonyliv.com",
+        "zee5.com",
+        "discoveryplus.com",
+        "showtime.com",
+        "starz.com",
+    }
+)
+
+
+def is_drm_platform_domain(domain: str | None) -> bool:
+    """Return True if domain belongs to a known DRM-only subscription platform."""
+    host = (domain or "").strip().lower().lstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in DRM_PLATFORM_DOMAINS)
+
+
+_BODY_DRM_RE = re.compile(
+    r"(?:SAMPLE-AES|com\.apple\.streamingkeydelivery|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|9a04f079-9840-4286-ab92-e65be0885f95|widevine|playready)",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_SNIFF_MIMES = frozenset(
+    {
+        "",
+        "text/plain",
+        "application/octet-stream",
+        "application/xml",
+        "text/xml",
+    }
+)
 
 # Raw stream chunks and init segments should never be presented as standalone downloads
 _SEGMENT_RE = re.compile(
@@ -162,6 +211,7 @@ class SniffedCandidate:
     mime_type: str
     score: int
     size_bytes: int | None = None
+    request_headers: tuple[tuple[str, str], ...] = ()
 
 
 def is_segment_url(url: str) -> bool:
@@ -175,10 +225,18 @@ def detect_js_shell_html(html: str) -> bool:
     return any(hint.lower() in low for hint in _JS_SHELL_HINTS)
 
 
+def _freeze_headers(headers: dict[str, str] | None) -> tuple[tuple[str, str], ...]:
+    if not headers:
+        return ()
+    clean = sanitize_request_headers(headers, strict=False)
+    return tuple(sorted(clean.items()))
+
+
 def classify_sniffed_request(
     url: str,
     content_type: str | None = None,
     content_length: int | None = None,
+    request_headers: dict[str, str] | None = None,
 ) -> SniffedCandidate | None:
     """Classify an observed browser network response into a ranked media/manifest candidate."""
     parsed = urlsplit(url)
@@ -192,6 +250,7 @@ def classify_sniffed_request(
 
     ct = (content_type or "").split(";")[0].strip().lower()
     ext = Path(parsed.path).suffix.lower()
+    frozen_hdrs = _freeze_headers(request_headers)
 
     if ext == ".m3u8" or ct in {"application/vnd.apple.mpegurl", "application/x-mpegurl"}:
         return SniffedCandidate(
@@ -200,6 +259,7 @@ def classify_sniffed_request(
             mime_type="application/vnd.apple.mpegurl",
             score=100,
             size_bytes=content_length,
+            request_headers=frozen_hdrs,
         )
     if ext == ".mpd" or ct == "application/dash+xml":
         return SniffedCandidate(
@@ -208,6 +268,7 @@ def classify_sniffed_request(
             mime_type="application/dash+xml",
             score=98,
             size_bytes=content_length,
+            request_headers=frozen_hdrs,
         )
     if ext in {".vtt", ".srt", ".ttml"} or ct in {"text/vtt", "application/x-subrip"}:
         return SniffedCandidate(
@@ -216,6 +277,7 @@ def classify_sniffed_request(
             mime_type=ct or "text/vtt",
             score=60,
             size_bytes=content_length,
+            request_headers=frozen_hdrs,
         )
     if ct.startswith("video/") or ext in {".mp4", ".webm", ".mov", ".mkv"}:
         # Ignore tiny tracking/probe chunks (< 50 KB when size is known)
@@ -227,6 +289,7 @@ def classify_sniffed_request(
             mime_type=ct or mimetypes.guess_type(url)[0] or "video/mp4",
             score=85,
             size_bytes=content_length,
+            request_headers=frozen_hdrs,
         )
     if ct.startswith("audio/") or ext in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".flac"}:
         if content_length is not None and content_length < 20_000:
@@ -237,8 +300,92 @@ def classify_sniffed_request(
             mime_type=ct or mimetypes.guess_type(url)[0] or "audio/mpeg",
             score=75,
             size_bytes=content_length,
+            request_headers=frozen_hdrs,
         )
     return None
+
+
+def classify_sniffed_body(
+    url: str,
+    body_prefix: bytes,
+    *,
+    content_length: int | None = None,
+    request_headers: dict[str, str] | None = None,
+) -> tuple[SniffedCandidate | None, bool]:
+    """Detect disguised/extensionless HLS, DASH, MP4, or WebM streams via response magic bytes.
+
+    Returns (candidate, is_drm_manifest).
+    """
+    if not body_prefix or is_segment_url(url):
+        return None, False
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None, False
+    host = (parsed.hostname or "").lower()
+    if any(ad in host for ad in _AD_TRACKER_HOSTS):
+        return None, False
+
+    head_text = body_prefix[:4096].decode("utf-8", errors="ignore").lstrip()
+    head_upper = head_text.upper()
+    frozen_hdrs = _freeze_headers(request_headers)
+
+    if head_upper.startswith("#EXTM3U"):
+        if _BODY_DRM_RE.search(head_text):
+            return None, True
+        return (
+            SniffedCandidate(
+                url=url,
+                kind="hls",
+                mime_type="application/vnd.apple.mpegurl",
+                score=100,
+                size_bytes=content_length,
+                request_headers=frozen_hdrs,
+            ),
+            False,
+        )
+    if "<MPD" in head_upper[:512]:
+        if _BODY_DRM_RE.search(head_text):
+            return None, True
+        return (
+            SniffedCandidate(
+                url=url,
+                kind="dash",
+                mime_type="application/dash+xml",
+                score=98,
+                size_bytes=content_length,
+                request_headers=frozen_hdrs,
+            ),
+            False,
+        )
+    if len(body_prefix) >= 8 and body_prefix[4:8] == b"ftyp":
+        if content_length is not None and content_length < 50_000:
+            return None, False
+        return (
+            SniffedCandidate(
+                url=url,
+                kind="video",
+                mime_type="video/mp4",
+                score=85,
+                size_bytes=content_length,
+                request_headers=frozen_hdrs,
+            ),
+            False,
+        )
+    if body_prefix.startswith(b"\x1a\x45\xdf\xa3"):
+        if content_length is not None and content_length < 50_000:
+            return None, False
+        return (
+            SniffedCandidate(
+                url=url,
+                kind="video",
+                mime_type="video/webm",
+                score=85,
+                size_bytes=content_length,
+                request_headers=frozen_hdrs,
+            ),
+            False,
+        )
+    return None, False
 
 
 def rank_sniffed_candidates(candidates: list[SniffedCandidate]) -> list[SniffedCandidate]:
@@ -246,7 +393,9 @@ def rank_sniffed_candidates(candidates: list[SniffedCandidate]) -> list[SniffedC
     best_by_url: dict[str, SniffedCandidate] = {}
     for c in candidates:
         prev = best_by_url.get(c.url)
-        if prev is None or c.score > prev.score:
+        if prev is None or c.score > prev.score or (
+            c.score == prev.score and len(c.request_headers) > len(prev.request_headers)
+        ):
             best_by_url[c.url] = c
     return sorted(
         best_by_url.values(),
@@ -319,6 +468,12 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
         *,
         cancel_token: CancellationToken | None = None,
     ) -> NormalizedMediaOutput:
+        if is_drm_platform_domain(ctx.domain):
+            raise AdapterError(
+                ErrorCode.ERR_DRM_PROTECTED,
+                f"'{ctx.domain}' is a DRM-protected streaming platform and is not supported.",
+                engine_id=self.id,
+            )
         if not self._playwright_available():
             raise AdapterError(
                 ErrorCode.ERR_INTERNAL,
@@ -326,12 +481,15 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
                 engine_id=self.id,
             )
 
+        from playwright.async_api import Error as PlaywrightError
         from playwright.async_api import async_playwright
 
         t0 = time.monotonic()
         timeout_ms = min(options.timeout_seconds, self._settings.browser_timeout_seconds) * 1000
         sniffed: list[SniffedCandidate] = []
         subtitles: list[SubtitleTrack] = []
+        body_tasks: list[asyncio.Task[None]] = []
+        drm_manifest_seen = False
 
         async with self._sem, async_playwright() as pw:
             launch_args = [
@@ -345,11 +503,19 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
             )
             browser = await pw.chromium.launch(headless=True, args=launch_args, proxy=proxy_cfg)
             try:
-                context = await browser.new_context(
-                    ignore_https_errors=False,
-                    accept_downloads=False,
-                    java_script_enabled=True,
+                extra_hdrs = sanitize_request_headers(
+                    {**ctx.request_headers, **options.request_headers}, strict=False
                 )
+                context_kwargs: dict = {
+                    "ignore_https_errors": False,
+                    "accept_downloads": False,
+                    "java_script_enabled": True,
+                }
+                if extra_hdrs.get("User-Agent"):
+                    context_kwargs["user_agent"] = extra_hdrs.pop("User-Agent")
+                if extra_hdrs:
+                    context_kwargs["extra_http_headers"] = extra_hdrs
+                context = await browser.new_context(**context_kwargs)
                 await context.add_init_script(_EME_DRM_INIT_SCRIPT)
 
                 async def _route_guard(route) -> None:
@@ -372,17 +538,49 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
                 await context.route("**/*", _route_guard)
                 page = await context.new_page()
 
+                async def _peek_body(response, cl: int | None, req_hdrs: dict[str, str]) -> None:
+                    nonlocal drm_manifest_seen
+                    try:
+                        raw = await response.body()
+                    except (PlaywrightError, RuntimeError, ValueError, OSError):
+                        return
+                    if not raw or len(raw) > 512_000:
+                        return
+                    cand, is_drm = classify_sniffed_body(
+                        response.url,
+                        raw[:8192],
+                        content_length=cl or len(raw),
+                        request_headers=req_hdrs,
+                    )
+                    if is_drm:
+                        drm_manifest_seen = True
+                    elif cand is not None:
+                        sniffed.append(cand)
+
                 def _on_response(response) -> None:
                     headers = response.headers
                     cl_raw = headers.get("content-length")
                     cl = int(cl_raw) if (cl_raw and cl_raw.isdigit()) else None
+                    try:
+                        req_hdrs = sanitize_request_headers(response.request.headers, strict=False)
+                    except (PlaywrightError, AttributeError, TypeError, ValueError):
+                        req_hdrs = {}
+                    ct_base = (headers.get("content-type") or "").split(";")[0].strip().lower()
                     cand = classify_sniffed_request(
                         response.url,
                         headers.get("content-type"),
                         cl,
+                        request_headers=req_hdrs,
                     )
                     if cand is not None:
                         sniffed.append(cand)
+                    elif (
+                        response.status == 200
+                        and ct_base in _AMBIGUOUS_SNIFF_MIMES
+                        and (cl is None or cl <= 262_144)
+                        and len(body_tasks) < 20
+                    ):
+                        body_tasks.append(asyncio.create_task(_peek_body(response, cl, req_hdrs)))
 
                 page.on("response", _on_response)
 
@@ -390,9 +588,27 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
                     await page.goto(ctx.url, wait_until="domcontentloaded", timeout=timeout_ms)
                     await page.wait_for_timeout(1500)
                     dom = await page.evaluate(_INSPECT_DOM_JS)
+                    # Also inspect embedded player iframes (Vimeo/Bunny/JWPlayer/custom embeds)
+                    frame_media: list[tuple[str, str]] = []
+                    drm_key = dom.get("drm") or ""
+                    for frame in page.frames:
+                        if frame == page.main_frame:
+                            continue
+                        try:
+                            fdom = await frame.evaluate(_INSPECT_DOM_JS)
+                            if fdom.get("drm") and not drm_key:
+                                drm_key = str(fdom["drm"])
+                            f_url = frame.url or page.url
+                            for item in fdom.get("mediaUrls") or []:
+                                frame_media.append((urljoin(f_url, item.get("url", "")), f_url))
+                        except (PlaywrightError, RuntimeError, ValueError, TypeError):
+                            pass
                     # Allow player network requests triggered by muted play click to fire
                     await page.wait_for_timeout(2000)
-                    drm_key = dom.get("drm") or await page.evaluate("window.__neonSyncDrm || ''")
+                    if not drm_key:
+                        drm_key = await page.evaluate("window.__neonSyncDrm || ''")
+                    if body_tasks:
+                        await asyncio.gather(*body_tasks, return_exceptions=True)
                 except Exception as exc:
                     raise AdapterError(
                         ErrorCode.ERR_TIMEOUT if "Timeout" in str(exc) else ErrorCode.ERR_INTERNAL,
@@ -401,23 +617,30 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
                         retryable=True,
                     ) from exc
 
-                if drm_key:
+                if drm_key or drm_manifest_seen:
                     raise AdapterError(
                         ErrorCode.ERR_DRM_PROTECTED,
-                        f"Page requested EME DRM key system ({drm_key}); DRM bypass is not supported.",
+                        f"Page requested DRM protection ({drm_key or 'encrypted manifest'}); DRM bypass is not supported.",
                         engine_id=self.id,
                     )
 
                 final_url = page.url
                 for item in dom.get("mediaUrls") or []:
                     abs_url = urljoin(final_url, item.get("url", ""))
-                    cand = classify_sniffed_request(abs_url)
+                    cand = classify_sniffed_request(abs_url, request_headers={"Referer": final_url})
+                    if cand:
+                        sniffed.append(cand)
+                for abs_url, frame_ref in frame_media:
+                    cand = classify_sniffed_request(abs_url, request_headers={"Referer": frame_ref})
                     if cand:
                         sniffed.append(cand)
 
                 for node in dom.get("jsonLd") or []:
                     if isinstance(node, dict) and isinstance(node.get("contentUrl"), str):
-                        cand = classify_sniffed_request(urljoin(final_url, node["contentUrl"]))
+                        cand = classify_sniffed_request(
+                            urljoin(final_url, node["contentUrl"]),
+                            request_headers={"Referer": final_url},
+                        )
                         if cand:
                             sniffed.append(cand)
 
@@ -462,6 +685,7 @@ class PlaywrightFallbackAdapter(ExtractorAdapter):
                     has_video=(cand.kind in {"hls", "dash", "video"}),
                     has_audio=True,
                     direct_media_url=cand.url,
+                    request_headers=dict(cand.request_headers),
                 )
             )
 

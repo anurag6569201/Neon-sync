@@ -10,6 +10,13 @@ from .file_guard import (
     ensure_safe_path,
     sanitize_filename,
 )
+from .headers import (
+    ALLOWED_REQUEST_HEADERS,
+    SENSITIVE_REQUEST_HEADERS,
+    has_sensitive_headers,
+    redact_sensitive_headers,
+    sanitize_request_headers,
+)
 from .subprocess_guard import (
     CancellationToken,
     SubprocessCancelledError,
@@ -26,6 +33,8 @@ from .url_validator import (
 )
 
 __all__ = [
+    "ALLOWED_REQUEST_HEADERS",
+    "SENSITIVE_REQUEST_HEADERS",
     "CancellationToken",
     "DiskQuotaError",
     "FileValidationError",
@@ -41,8 +50,11 @@ __all__ = [
     "detect_magic_mime",
     "ensure_safe_path",
     "find_binary",
+    "has_sensitive_headers",
     "is_public_ip",
+    "redact_sensitive_headers",
     "run_safe_subprocess",
     "sanitize_filename",
+    "sanitize_request_headers",
     "validate_and_canonicalize_url",
 ]

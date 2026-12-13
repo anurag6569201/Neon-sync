@@ -46,6 +46,7 @@ from neon_sync.security import (
     find_binary,
     run_safe_subprocess,
     sanitize_filename,
+    sanitize_request_headers,
 )
 
 from .base import AdapterError, DownloadArtifact, ExtractorAdapter, ProgressCallback, UrlContext
@@ -258,7 +259,12 @@ class StreamlinkAdapter(ExtractorAdapter):
             )
         return MatchScore(engine_id=self.id, confidence=0, reason="Not a known live-stream target.")
 
-    def build_probe_argv(self, url: str) -> list[str]:
+    def build_probe_argv(
+        self,
+        url: str,
+        *,
+        request_headers: dict[str, str] | None = None,
+    ) -> list[str]:
         argv = [
             self._exe(),
             "--json",
@@ -266,6 +272,8 @@ class StreamlinkAdapter(ExtractorAdapter):
             "--http-timeout",
             "15",
         ]
+        for h_key, h_val in sanitize_request_headers(request_headers, strict=False).items():
+            argv.extend(["--http-header", f"{h_key}={h_val}"])
         if self._settings.egress_proxy_url:
             argv.extend(["--http-proxy", self._settings.egress_proxy_url])
         argv.extend(["--", url])
@@ -277,6 +285,8 @@ class StreamlinkAdapter(ExtractorAdapter):
         quality: str,
         output_path: Path,
         max_duration_seconds: int,
+        *,
+        request_headers: dict[str, str] | None = None,
     ) -> list[str]:
         argv = [
             self._exe(),
@@ -287,6 +297,8 @@ class StreamlinkAdapter(ExtractorAdapter):
             "--output",
             str(output_path),
         ]
+        for h_key, h_val in sanitize_request_headers(request_headers, strict=False).items():
+            argv.extend(["--http-header", f"{h_key}={h_val}"])
         if self._settings.egress_proxy_url:
             argv.extend(["--http-proxy", self._settings.egress_proxy_url])
         argv.extend(["--", url, quality])
@@ -300,7 +312,8 @@ class StreamlinkAdapter(ExtractorAdapter):
         cancel_token: CancellationToken | None = None,
     ) -> NormalizedMediaOutput:
         t0 = time.monotonic()
-        argv = self.build_probe_argv(ctx.url)
+        merged_headers = {**ctx.request_headers, **options.request_headers}
+        argv = self.build_probe_argv(ctx.url, request_headers=merged_headers)
         try:
             res = await run_safe_subprocess(
                 argv,
@@ -346,7 +359,14 @@ class StreamlinkAdapter(ExtractorAdapter):
 
         disk_name = f"{uuid.uuid4().hex}.ts"
         output_path = ensure_safe_path(plan.output_dir, plan.output_dir / disk_name)
-        argv = self.build_record_argv(ctx.url, quality, output_path, max_dur)
+        merged_headers = {**ctx.request_headers, **plan.request_headers}
+        argv = self.build_record_argv(
+            ctx.url,
+            quality,
+            output_path,
+            max_dur,
+            request_headers=merged_headers,
+        )
 
         try:
             res = await run_safe_subprocess(

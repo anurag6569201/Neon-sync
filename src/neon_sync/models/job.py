@@ -6,8 +6,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from .headers import sanitize_request_headers
 from .media import NormalizedMediaOutput
 from .options import AdvancedProcessingOptions
 
@@ -30,6 +31,12 @@ class ProbeRequest(BaseModel):
     include_subtitles: bool = True
     allow_browser_fallback: bool = False
     bypass_cache: bool = False
+    request_headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("request_headers")
+    @classmethod
+    def _validate_request_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        return sanitize_request_headers(value, strict=True)
 
 
 class DownloadRequest(AdvancedProcessingOptions):
@@ -39,6 +46,12 @@ class DownloadRequest(AdvancedProcessingOptions):
     allow_browser_fallback: bool = False
     max_items: int = Field(default=50, ge=1, le=200)
     idempotency_key: str | None = Field(default=None, max_length=128)
+    request_headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("request_headers")
+    @classmethod
+    def _validate_request_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        return sanitize_request_headers(value, strict=True)
 
 
 class BatchDownloadRequest(AdvancedProcessingOptions):
@@ -46,6 +59,12 @@ class BatchDownloadRequest(AdvancedProcessingOptions):
     mode: Literal["auto", "video", "audio", "image", "direct", "webpage"] = "auto"
     allow_browser_fallback: bool = False
     max_items: int = Field(default=50, ge=1, le=200)
+    request_headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("request_headers")
+    @classmethod
+    def _validate_request_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        return sanitize_request_headers(value, strict=True)
 
 
 class ProgressEvent(BaseModel):

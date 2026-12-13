@@ -10,9 +10,11 @@ from neon_sync.adapters import (
     ExtractorAdapter,
     UrlContext,
 )
+from neon_sync.adapters.browser_fallback import is_drm_platform_domain
 from neon_sync.adapters.gallery_dl import GALLERY_PRIMARY_DOMAINS
 from neon_sync.adapters.ytdlp import VIDEO_PRIORITY_DOMAINS
 from neon_sync.models import (
+    ContentType,
     EngineCapability,
     ErrorCode,
     NormalizedMediaOutput,
@@ -73,6 +75,17 @@ class UrlRouter:
                 return explicit
 
         used_id = probe_result.engine.engine_used
+        # When Tier-1/Tier-3 discovered an embedded/sniffed stream or embed URL distinct from the
+        # page URL, re-rank downloaders against the handoff URL (e.g., .m3u8 -> N_m3u8DL-RE/yt-dlp,
+        # Vimeo/YouTube iframe -> yt-dlp, large MP4 -> aria2).
+        if ctx.validated.canonical_url != probe_result.url:
+            candidates = self._registry.select_candidates(
+                ctx,
+                required_capabilities={EngineCapability.DOWNLOAD_MEDIA},
+            )
+            if candidates:
+                return candidates[0].adapter
+
         # Upgrade large direct files from direct-http to aria2 when aria2 is installed & healthy
         if used_id == "direct-http" and probe_result.size_bytes is not None:
             ctx.head_content_length = probe_result.size_bytes
@@ -107,6 +120,12 @@ class UrlRouter:
         cancel_token: CancellationToken | None = None,
     ) -> NormalizedMediaOutput:
         """Probe candidate engines in ranked order with hard-stops on fatal/policy errors."""
+        if is_drm_platform_domain(ctx.domain):
+            raise AdapterError(
+                ErrorCode.ERR_DRM_PROTECTED,
+                f"'{ctx.domain}' is a DRM-protected streaming platform and is not supported.",
+                engine_id="router",
+            )
         await self.enrich_context_if_needed(ctx)
         candidates = self.rank_for_probe(
             ctx,
@@ -123,6 +142,8 @@ class UrlRouter:
         attempted: list[str] = []
         warnings: list[WarningInfo] = []
         last_error: AdapterError | None = None
+        webpage_fallback_result: NormalizedMediaOutput | None = None
+        has_browser_candidate = any(c.adapter.id == "playwright" for c in candidates)
 
         for candidate in candidates:
             adapter = candidate.adapter
@@ -139,6 +160,19 @@ class UrlRouter:
             for attempt in range(max_attempts):
                 try:
                     result = await adapter.probe(ctx, options, cancel_token=cancel_token)
+                    # When auto/video/audio extraction was requested with browser fallback enabled
+                    # and direct-http only found a static HTML shell with no media formats,
+                    # escalate to Tier-3 Playwright to sniff JS-loaded streams.
+                    if (
+                        adapter.id == "direct-http"
+                        and options.allow_browser_fallback
+                        and has_browser_candidate
+                        and ctx.mode in {"auto", "video", "audio"}
+                        and result.content_type == ContentType.WEBPAGE
+                        and not result.available_formats
+                    ):
+                        webpage_fallback_result = result
+                        break
                     self._registry.record_outcome(adapter.id, ctx.domain, success=True)
                     result.engine.fallback_chain = list(attempted)
                     if warnings:
@@ -176,6 +210,12 @@ class UrlRouter:
                         )
                     )
                     break
+
+        if webpage_fallback_result is not None:
+            webpage_fallback_result.engine.fallback_chain = list(attempted)
+            if warnings:
+                webpage_fallback_result.warnings.extend(warnings)
+            return webpage_fallback_result
 
         if last_error is not None:
             raise last_error

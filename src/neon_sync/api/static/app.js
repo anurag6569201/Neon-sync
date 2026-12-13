@@ -2251,6 +2251,9 @@
     delete acc._spawnUrl;
 
     const payload = { url: targetUrl, ...acc };
+    if (src?.usedDeepScan || src?.probe?.engine?.used_browser_fallback) {
+      payload.allow_browser_fallback = true;
+    }
     const limits = state.capabilities?.limits;
     if (src?.probe?.content_type === "gallery") payload.max_items = Math.min(200, limits?.gallery_items || 100);
     if (src?.probe?.content_type === "playlist") payload.max_items = Math.min(200, limits?.playlist_items || 50);
@@ -4491,6 +4494,18 @@
         }),
       });
       if (!isCurrentNode(node) || node.probeRun !== probeRun) return;
+      // Auto-escalate to Dynamic Web Renderer when a static HTML page embeds a JS video player
+      // (hls.js, dash.js, video.js, Plyr, Shaka, etc.) with no static direct formats.
+      if (
+        !allowBrowserFallback
+        && !node.usedDeepScan
+        && data?.content_type === "webpage"
+        && !(data.available_formats && data.available_formats.length)
+        && data.metadata?.extra?.js_player_detected
+        && capabilityAvailable("neon-dynamic-renderer")
+      ) {
+        return probeAndBloomLevel1(node, { allowBrowserFallback: true, bypassCache: true });
+      }
       node.probe = data;
       node.title = data.title || node.url;
       node.probeError = null;
@@ -4742,7 +4757,7 @@
   }
 
   /* ---------- Pin Saved Job to Canvas ---------- */
-  function pinJobToCanvas(job) {
+  function pinJobToCanvas(job, persist = true) {
     if (state.hasDemoGraph) clearDemoGraph();
     const src = spawnSourceWithPossibilities(job.url, null, false);
     if (job.result?.title && !src.title) {
@@ -4757,6 +4772,7 @@
     }
     const rn = upsertResultNodeForJob(job, src, null, "extract");
     if (!terminal(job.status)) watchJob(job.job_id, rn);
+    if (persist) persistWorkspace();
     sfx.plug();
     glideToWorld((src.x + rn.x) / 2 + 170, rn.y + 100, 0.92);
   }
@@ -4983,7 +4999,34 @@
     if (!dialog.open) dialog.showModal();
   }
 
-  function captureIncomingUrlFromLocation() {
+  async function captureIncomingUrlFromLocation() {
+    const params = new URLSearchParams(window.location.search);
+    const incomingJobId = (params.get("job") || "").trim();
+    if (incomingJobId) {
+      try {
+        window.history.replaceState({}, document.title, "/");
+      } catch (_) {}
+      let job = state.historyJobs.find((x) => x.job_id === incomingJobId) || null;
+      if (!job) {
+        try {
+          job = await apiRequest(`/v1/jobs/${encodeURIComponent(incomingJobId)}`, {}, 10000);
+        } catch (_) {
+          job = null;
+        }
+      }
+      if (job) {
+        recordHistoryJob(job);
+        pinJobToCanvas(job, true);
+        syncWorkspaceMeta();
+        toast(
+          job.status === "completed"
+            ? "Opened completed download from extension"
+            : "Opened active download from extension",
+          "ok"
+        );
+        return true;
+      }
+    }
     const incomingUrl = extractIncomingUrl(window.location.search);
     if (!incomingUrl) return false;
     try {
@@ -5234,7 +5277,7 @@
     for (const job of state.historyJobs) if (!terminal(job.status) && !state.hiddenJobIds.has(job.job_id)) pinnedJobIds.add(job.job_id);
     for (const jid of pinnedJobIds) {
       const j = state.historyJobs.find((x) => x.job_id === jid);
-      if (j) pinJobToCanvas(j);
+      if (j) pinJobToCanvas(j, false);
     }
     for (const note of (saved.notes || [])) spawnNoteNode(note.x, note.y, note.text, null, note.id);
     for (const edge of (saved.customEdges || [])) {
@@ -5258,6 +5301,6 @@
     registerServiceWorker();
     syncWorkspaceMeta();
     await Promise.all([loadCoreHealth(), hydrateFromBackend()]);
-    captureIncomingUrlFromLocation();
+    await captureIncomingUrlFromLocation();
   })();
 })();

@@ -121,6 +121,7 @@ class ProbeOptions(BaseModel):
     include_subtitles: bool = True
     preferred_engine: str | None = None
     allow_browser_fallback: bool = False
+    request_headers: dict[str, str] = Field(default_factory=dict)
 
 
 class DownloadPlan(AdvancedProcessingOptions):
@@ -131,3 +132,4 @@ class DownloadPlan(AdvancedProcessingOptions):
     max_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=1)
     max_items: int = Field(default=50, ge=1, le=500)
     timeout_seconds: int = Field(default=1800, ge=10, le=7200)
+    request_headers: dict[str, str] = Field(default_factory=dict)

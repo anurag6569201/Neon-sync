@@ -118,6 +118,7 @@ class FormatInfo(BaseModel):
     requires_muxing: bool = False
     direct_media_url: str | None = None
     expires_at: datetime | None = None
+    request_headers: dict[str, str] = Field(default_factory=dict, exclude=True)
 
 
 class SubtitleTrack(BaseModel):

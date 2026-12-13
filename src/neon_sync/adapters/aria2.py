@@ -33,6 +33,7 @@ from neon_sync.security import (
     find_binary,
     run_safe_subprocess,
     sanitize_filename,
+    sanitize_request_headers,
 )
 
 from .base import AdapterError, DownloadArtifact, ExtractorAdapter, ProgressCallback, UrlContext
@@ -116,7 +117,14 @@ class Aria2Adapter(ExtractorAdapter):
             engine_id=self.id,
         )
 
-    def build_download_argv(self, url: str, output_dir: Path, filename: str) -> list[str]:
+    def build_download_argv(
+        self,
+        url: str,
+        output_dir: Path,
+        filename: str,
+        *,
+        request_headers: dict[str, str] | None = None,
+    ) -> list[str]:
         """Build locked-down aria2c argv with RPC, BitTorrent, and Metalink disabled."""
         argv = [
             self._exe(),
@@ -139,6 +147,8 @@ class Aria2Adapter(ExtractorAdapter):
             "-o",
             filename,
         ]
+        for h_key, h_val in sanitize_request_headers(request_headers, strict=False).items():
+            argv.append(f"--header={h_key}: {h_val}")
         if self._settings.egress_proxy_url:
             argv.extend(["--all-proxy", self._settings.egress_proxy_url])
         argv.extend(["--", url])
@@ -166,7 +176,13 @@ class Aria2Adapter(ExtractorAdapter):
         disk_name = f"{uuid.uuid4().hex}{ext}"
         target_path = ensure_safe_path(plan.output_dir, plan.output_dir / disk_name)
 
-        argv = self.build_download_argv(ctx.url, plan.output_dir, disk_name)
+        merged_headers = {**ctx.request_headers, **plan.request_headers}
+        argv = self.build_download_argv(
+            ctx.url,
+            plan.output_dir,
+            disk_name,
+            request_headers=merged_headers,
+        )
         try:
             res = await run_safe_subprocess(
                 argv,

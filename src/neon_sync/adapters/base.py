@@ -58,6 +58,7 @@ class UrlContext:
     head_filename: str | None = None
     prefetched_html: str | None = None
     is_collection: bool = False
+    request_headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def url(self) -> str:

@@ -23,6 +23,7 @@ from neon_sync.models import (
     ProgressEvent,
     WarningInfo,
 )
+from neon_sync.security import redact_sensitive_headers
 
 PUBLIC_ENGINE_ID = "neon-sync"
 PUBLIC_MEDIA_PROCESSOR_ID = "neon-sync-media"
@@ -226,6 +227,8 @@ def brand_progress_event(event: ProgressEvent) -> ProgressEvent:
 def brand_job_record(record: JobRecord) -> JobRecord:
     """Return a white-labeled copy of JobRecord safe for public API responses."""
     rec = record.model_copy(deep=True)
+    if rec.request.request_headers:
+        rec.request.request_headers = redact_sensitive_headers(rec.request.request_headers)
     if rec.progress is not None:
         rec.progress = brand_progress_event(rec.progress)
     if rec.result is not None:

@@ -42,7 +42,9 @@ from neon_sync.security import (
     DiskQuotaError,
     UrlValidationError,
     check_free_disk_floor,
+    has_sensitive_headers,
     sanitize_filename,
+    sanitize_request_headers,
     validate_and_canonicalize_url,
 )
 
@@ -71,8 +73,8 @@ class ExtractionOrchestrator:
         self._storage = storage
         self._router = UrlRouter(registry)
         self._probe_semaphore = asyncio.Semaphore(max(1, settings.max_concurrent_probes))
-        self._probe_cache: dict[tuple[str, str | None, int, bool, int], tuple[float, NormalizedMediaOutput]] = {}
-        self._inflight_probes: dict[tuple[str, str | None, int, bool, int], asyncio.Task[NormalizedMediaOutput]] = {}
+        self._probe_cache: dict[tuple, tuple[float, NormalizedMediaOutput]] = {}
+        self._inflight_probes: dict[tuple, asyncio.Task[NormalizedMediaOutput]] = {}
 
     async def probe(
         self,
@@ -86,28 +88,37 @@ class ExtractionOrchestrator:
             max_length=self._settings.max_url_length,
         )
 
+        req_headers = sanitize_request_headers(request.request_headers, strict=False)
+        sensitive_headers = has_sensitive_headers(req_headers)
         pref_engine = getattr(request, "preferred_engine", None)
+        header_sig = tuple(sorted(req_headers.items())) if not sensitive_headers else ()
         cache_key = (
             validated.canonical_url,
             pref_engine,
             request.max_items,
             request.allow_browser_fallback,
             request.playlist_start,
+            header_sig,
         )
         now = time.monotonic()
-        if not request.bypass_cache and cache_key in self._probe_cache:
+        if not request.bypass_cache and not sensitive_headers and cache_key in self._probe_cache:
             ts, cached = self._probe_cache[cache_key]
             if (now - ts) < self._settings.probe_cache_ttl_seconds:
                 return cached.model_copy(deep=True)
             self._probe_cache.pop(cache_key, None)
 
         # Coalesce concurrent probes for the exact same canonical URL (e.g. Probe + Watch Live)
-        if not request.bypass_cache and cancel_token is None and cache_key in self._inflight_probes:
+        if (
+            not request.bypass_cache
+            and not sensitive_headers
+            and cancel_token is None
+            and cache_key in self._inflight_probes
+        ):
             shared_result = await asyncio.shield(self._inflight_probes[cache_key])
             return shared_result.model_copy(deep=True)
 
         job_id = f"probe_{uuid.uuid4().hex[:16]}"
-        ctx = UrlContext(validated=validated, job_id=job_id)
+        ctx = UrlContext(validated=validated, job_id=job_id, request_headers=dict(req_headers))
         options = ProbeOptions(
             timeout_seconds=self._settings.probe_timeout_seconds,
             max_items=request.max_items,
@@ -117,13 +128,14 @@ class ExtractionOrchestrator:
             allow_browser_fallback=(
                 request.allow_browser_fallback and self._settings.enable_browser_fallback
             ),
+            request_headers=dict(req_headers),
         )
         async def run_probe() -> NormalizedMediaOutput:
             async with self._probe_semaphore:
                 return await self._router.probe_with_fallback(ctx, options, cancel_token=cancel_token)
 
         task = asyncio.create_task(run_probe())
-        if cancel_token is None:
+        if cancel_token is None and not sensitive_headers:
             self._inflight_probes[cache_key] = task
         try:
             result = await task
@@ -131,7 +143,8 @@ class ExtractionOrchestrator:
             if self._inflight_probes.get(cache_key) is task:
                 self._inflight_probes.pop(cache_key, None)
 
-        self._probe_cache[cache_key] = (time.monotonic(), result.model_copy(deep=True))
+        if not sensitive_headers:
+            self._probe_cache[cache_key] = (time.monotonic(), result.model_copy(deep=True))
         return result
 
     async def _emit(self, cb: ProgressCallback | None, event: ProgressEvent) -> None:
@@ -313,7 +326,14 @@ class ExtractionOrchestrator:
         except DiskQuotaError as exc:
             raise AdapterError(ErrorCode.ERR_QUOTA_EXCEEDED, str(exc), engine_id="orchestrator") from exc
 
-        ctx = UrlContext(validated=validated, job_id=job_id, mode=request.mode)
+        req_headers = sanitize_request_headers(request.request_headers, strict=False)
+        sensitive_headers = has_sensitive_headers(req_headers)
+        ctx = UrlContext(
+            validated=validated,
+            job_id=job_id,
+            mode=request.mode,
+            request_headers=dict(req_headers),
+        )
         await self._emit(
             progress_cb,
             ProgressEvent(
@@ -327,15 +347,17 @@ class ExtractionOrchestrator:
 
         # Stage 3-6: Route & Probe (reuse fresh cached probe when available to avoid double-probing!)
         pref_engine = getattr(request, "preferred_engine", None)
+        header_sig = tuple(sorted(req_headers.items())) if not sensitive_headers else ()
         cache_key = (
             validated.canonical_url,
             pref_engine,
             request.max_items,
             request.allow_browser_fallback,
             1,  # Download probes never reuse a later metadata page.
+            header_sig,
         )
         now = time.monotonic()
-        cached_entry = self._probe_cache.get(cache_key)
+        cached_entry = None if sensitive_headers else self._probe_cache.get(cache_key)
         if cached_entry is not None and (now - cached_entry[0]) < self._settings.probe_cache_ttl_seconds:
             result = cached_entry[1].model_copy(deep=True)
             result.job_id = job_id
@@ -348,12 +370,27 @@ class ExtractionOrchestrator:
                 allow_browser_fallback=(
                     request.allow_browser_fallback and self._settings.enable_browser_fallback
                 ),
+                request_headers=dict(req_headers),
             )
             result = await self._router.probe_with_fallback(ctx, probe_opts, cancel_token=cancel_token)
-            self._probe_cache[cache_key] = (now, result.model_copy(deep=True))
+            if not sensitive_headers:
+                self._probe_cache[cache_key] = (now, result.model_copy(deep=True))
 
-        # If Tier-3 browser fallback discovered a direct media/manifest URL, hand off to Tier-1/2
-        if result.engine.used_browser_fallback and result.available_formats:
+        # If Tier-3 browser fallback or static HTML discovery found a direct media/stream URL,
+        # hand off to Tier-1/2 along with any captured request headers (Referer/Origin/Cookie/UA).
+        effective_headers = dict(req_headers)
+        should_handoff_format = (
+            result.engine.used_browser_fallback
+            or (
+                result.engine.engine_used == "direct-http"
+                and result.content_type in {ContentType.VIDEO, ContentType.AUDIO}
+                and request.webpage_format is None
+                and request.mode != "webpage"
+                and bool(result.available_formats)
+                and result.available_formats[0].direct_media_url != result.url
+            )
+        )
+        if should_handoff_format and result.available_formats:
             chosen_fmt = next(
                 (f for f in result.available_formats if f.format_id == request.format_id and f.direct_media_url),
                 next((f for f in result.available_formats if f.direct_media_url), None),
@@ -364,12 +401,20 @@ class ExtractionOrchestrator:
                     allow_private=self._settings.allow_private_addresses,
                     max_length=self._settings.max_url_length,
                 )
+                merged_headers = {
+                    **sanitize_request_headers(chosen_fmt.request_headers, strict=False),
+                    **effective_headers,
+                }
+                if "Referer" not in merged_headers and result.url:
+                    merged_headers["Referer"] = result.url
+                effective_headers = merged_headers
                 ctx = UrlContext(
                     validated=handoff_validated,
                     job_id=job_id,
                     mode=request.mode,
                     head_content_type=chosen_fmt.mime_type,
                     head_content_length=chosen_fmt.size_bytes,
+                    request_headers=dict(effective_headers),
                 )
 
         # Pre-flight size quota check if known.
@@ -498,6 +543,7 @@ class ExtractionOrchestrator:
                 custom_filename_prefix=request.custom_filename_prefix,
                 max_bytes=self._settings.max_job_bytes,
                 max_items=request.max_items,
+                request_headers=dict(effective_headers),
                 timeout_seconds=self._settings.download_timeout_seconds,
             )
 

@@ -102,6 +102,95 @@ _FEED_MIMES = frozenset(
     }
 )
 _FEED_EXTS = frozenset({".rss", ".atom", ".xml"})
+_EMBED_VIDEO_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "player.vimeo.com",
+    "vimeo.com",
+    "dailymotion.com",
+    "dai.ly",
+    "fast.wistia.net",
+    "wistia.com",
+    "loom.com",
+    "streamable.com",
+    "iframe.mediadelivery.net",
+    "cloudflarestream.com",
+    "videodelivery.net",
+    "player.twitch.tv",
+    "clips.twitch.tv",
+    "rumble.com",
+    "jwplatform.com",
+    "cdn.jwplayer.com",
+    "players.brightcove.net",
+    "player.bilibili.com",
+    "play.vidyard.com",
+    "vk.com",
+    "ok.ru",
+    "bitchute.com",
+    "odysee.com",
+    "peertube",
+)
+_INLINE_MEDIA_URL_RE = re.compile(
+    r"""https?:\\?/\\?/[^\s"'<>\\)]+?\.(?:m3u8|mpd|mp4|webm|mov)(?:\?[^\s"'<>\\)]*)?""",
+    re.IGNORECASE,
+)
+_INLINE_SEGMENT_SKIP_RE = re.compile(
+    r"(?:init\.(?:mp4|m4s)|/range/\d+-\d+|[?&](?:range|bytestart|byterange)=)",
+    re.IGNORECASE,
+)
+_INLINE_AD_HOSTS = (
+    "doubleclick.net",
+    "googlesyndication.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "imasdk.googleapis.com",
+)
+
+
+def _is_embed_video_iframe(abs_url: str) -> bool:
+    parsed = urlsplit(abs_url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    if any(ad in host for ad in _INLINE_AD_HOSTS):
+        return False
+    if any(host == h or host.endswith(f".{h}") or h in host for h in _EMBED_VIDEO_HOSTS):
+        return True
+    return "/embed/" in path and any(k in path for k in ("video", "player", "watch", "stream"))
+
+
+def _extract_inline_script_media(html: str, base_url: str, *, limit: int = 8) -> list[str]:
+    """Discover direct .m3u8/.mpd/.mp4/.webm URLs embedded inside inline JS/JSON hydration scripts."""
+    normalized = html.replace("\\/", "/").replace("\\u0026", "&").replace("\\u002F", "/")
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _INLINE_MEDIA_URL_RE.finditer(normalized):
+        raw = match.group(0).rstrip(".,;)]}")
+        abs_url = urljoin(base_url, raw)
+        parsed = urlsplit(abs_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() not in {"http", "https"} or not host:
+            continue
+        if any(ad in host for ad in _INLINE_AD_HOSTS):
+            continue
+        if _INLINE_SEGMENT_SKIP_RE.search(abs_url):
+            continue
+        if abs_url not in seen:
+            seen.add(abs_url)
+            found.append(abs_url)
+            if len(found) >= limit:
+                break
+    # Prioritize adaptive manifests (.m3u8/.mpd) ahead of progressive files
+    found.sort(
+        key=lambda u: (
+            0 if urlsplit(u).path.lower().endswith(".m3u8")
+            else 1 if urlsplit(u).path.lower().endswith(".mpd")
+            else 2
+        )
+    )
+    return found
 
 
 def _parse_itunes_duration(raw: str | None) -> float | None:
@@ -431,7 +520,7 @@ def _extract_html_metadata(html: str, base_url: str) -> dict:
                     og_image = img
                 elif isinstance(img, list) and img and isinstance(img[0], str):
                     og_image = img[0]
-            content_url = node.get("contentUrl")
+            content_url = node.get("contentUrl") or node.get("embedUrl")
             if isinstance(content_url, str):
                 node_type = str(node.get("@type", "")).lower()
                 kind = "audio" if "audio" in node_type else "video"
@@ -440,13 +529,26 @@ def _extract_html_metadata(html: str, base_url: str) -> dict:
     # Inspect HTML5 <video>/<audio>/<source> tags
     for tag in soup.find_all(["video", "audio"]):
         kind = "audio" if tag.name == "audio" else "video"
-        src = tag.get("src")
+        src = tag.get("src") or tag.get("data-src")
         if src and not str(src).startswith(("blob:", "data:")):
             embedded_media.append((urljoin(base_url, str(src)), kind))
         for source in tag.find_all("source"):
-            ssrc = source.get("src")
+            ssrc = source.get("src") or source.get("data-src")
             if ssrc and not str(ssrc).startswith(("blob:", "data:")):
                 embedded_media.append((urljoin(base_url, str(ssrc)), kind))
+
+    # Inspect embedded video <iframe> players (YouTube, Vimeo, Bunny, Loom, Wistia, Cloudflare Stream, etc.)
+    for iframe in soup.find_all("iframe"):
+        isrc = iframe.get("src") or iframe.get("data-src") or iframe.get("data-lazy-src")
+        if not isrc:
+            continue
+        abs_iframe = urljoin(base_url, str(isrc).strip())
+        if _is_embed_video_iframe(abs_iframe):
+            embedded_media.append((abs_iframe, "video"))
+
+    # Inspect inline scripts & JSON hydration payloads (__NEXT_DATA__, player configs) for streams
+    for stream_url in _extract_inline_script_media(html, base_url):
+        embedded_media.append((stream_url, "video"))
 
     # Inspect inline <svg> logos & valid page <img> assets (strip any <script> tags from SVGs)
     svg_strings: list[str] = []
@@ -562,13 +664,21 @@ class DirectHttpAdapter(ExtractorAdapter):
             invocation_mode=InvocationMode.IN_PROCESS,
         )
 
-    def _build_client(self, timeout: float) -> httpx.AsyncClient:
+    def _build_client(
+        self,
+        timeout: float,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> httpx.AsyncClient:
+        headers = {"User-Agent": _USER_AGENT}
+        if extra_headers:
+            headers.update(extra_headers)
         return httpx.AsyncClient(
             proxy=self._settings.egress_proxy_url,
             follow_redirects=True,
             max_redirects=self._settings.max_redirects,
             timeout=httpx.Timeout(timeout, connect=10.0),
-            headers={"User-Agent": _USER_AGENT},
+            headers=headers,
         )
 
     def quick_match(self, ctx: UrlContext) -> MatchScore:
@@ -635,7 +745,7 @@ class DirectHttpAdapter(ExtractorAdapter):
 
     async def head_inspect(self, ctx: UrlContext, timeout: float = 10.0) -> None:
         """Perform a cheap HEAD (falling back to 1-byte Range GET) to enrich UrlContext."""
-        async with self._build_client(timeout) as client:
+        async with self._build_client(timeout, extra_headers=ctx.request_headers) as client:
             try:
                 resp = await client.head(ctx.url)
                 if resp.status_code in {405, 501}:
@@ -674,7 +784,8 @@ class DirectHttpAdapter(ExtractorAdapter):
         t0 = time.monotonic()
         warnings: list[WarningInfo] = []
 
-        async with self._build_client(float(options.timeout_seconds)) as client:
+        merged_headers = {**ctx.request_headers, **options.request_headers}
+        async with self._build_client(float(options.timeout_seconds), extra_headers=merged_headers) as client:
             try:
                 async with client.stream("GET", ctx.url) as resp:
                     if resp.status_code == 404 or resp.status_code == 410:
@@ -789,12 +900,32 @@ class DirectHttpAdapter(ExtractorAdapter):
                         extra_meta["json_ld_count"] = parsed["json_ld_count"]
                         extra_meta["webpage_stats"] = parsed["webpage_stats"]
                         extra_meta["webpage_assets_preview"] = parsed["webpage_assets_preview"]
+                        html_low = html.lower()
+                        extra_meta["js_player_detected"] = any(
+                            hint in html_low
+                            for hint in (
+                                "hls.js",
+                                "dash.all.min.js",
+                                "dashjs",
+                                "video.js",
+                                "videojs",
+                                "jwplayer",
+                                "plyr",
+                                "shaka-player",
+                                "<video",
+                            )
+                        )
 
                         for idx, (media_url, kind) in enumerate(parsed["embedded_media"], start=1):
                             ext = Path(urlsplit(media_url).path).suffix.lstrip(".").lower() or (
                                 "mp4" if kind == "video" else "mp3"
                             )
-                            guessed_mime = mimetypes.guess_type(media_url)[0] or f"{kind}/{ext}"
+                            if ext == "m3u8":
+                                guessed_mime = "application/vnd.apple.mpegurl"
+                            elif ext == "mpd":
+                                guessed_mime = "application/dash+xml"
+                            else:
+                                guessed_mime = mimetypes.guess_type(media_url)[0] or f"{kind}/{ext}"
                             proto = (
                                 ProtocolType.HLS
                                 if ext == "m3u8"
@@ -808,12 +939,13 @@ class DirectHttpAdapter(ExtractorAdapter):
                                 FormatInfo(
                                     format_id=f"embedded-{idx}",
                                     label=f"Embedded {kind} ({ext.upper()})",
-                                    container=ext,
+                                    container="mp4" if ext in {"m3u8", "mpd"} else ext,
                                     mime_type=guessed_mime,
                                     protocol=proto,
                                     has_video=(kind == "video"),
                                     has_audio=True,
                                     direct_media_url=media_url,
+                                    request_headers={"Referer": final_url},
                                 )
                             )
                         if formats:
@@ -875,7 +1007,14 @@ class DirectHttpAdapter(ExtractorAdapter):
             except httpx.HTTPError as exc:
                 raise AdapterError(
                     ErrorCode.ERR_INTERNAL,
-                    f"Direct HTTP request failed: {exc}",
+                    "Direct HTTP request failed: "
+                    + (
+                        str(exc)
+                        or (
+                            f"{type(exc).__name__} - the site closed or reset the connection. "
+                            "It may be blocked on your network/DNS, or refusing automated access."
+                        )
+                    ),
                     engine_id=self.id,
                     retryable=True,
                 ) from exc
@@ -918,7 +1057,8 @@ class DirectHttpAdapter(ExtractorAdapter):
     ) -> DownloadArtifact:
         """Extract clean Article Markdown/Text, RSS Feed Index, or Page SVG/Image Asset Pack."""
         fmt = plan.webpage_format or "markdown"
-        async with self._build_client(float(plan.timeout_seconds)) as client:
+        merged_headers = {**ctx.request_headers, **plan.request_headers}
+        async with self._build_client(float(plan.timeout_seconds), extra_headers=merged_headers) as client:
             resp = await client.get(ctx.url)
             if resp.status_code >= 400:
                 raise AdapterError(
@@ -1073,7 +1213,8 @@ class DirectHttpAdapter(ExtractorAdapter):
         temp_file = ensure_safe_path(plan.output_dir, plan.output_dir / f"{uuid.uuid4().hex}.part")
         warnings: list[WarningInfo] = []
 
-        async with self._build_client(float(plan.timeout_seconds)) as client:
+        merged_headers = {**ctx.request_headers, **plan.request_headers}
+        async with self._build_client(float(plan.timeout_seconds), extra_headers=merged_headers) as client:
             try:
                 async with client.stream("GET", ctx.url) as resp:
                     if resp.status_code >= 400:

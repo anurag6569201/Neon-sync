@@ -60,6 +60,7 @@ from neon_sync.security import (
     find_binary,
     run_safe_subprocess,
     sanitize_filename,
+    sanitize_request_headers,
 )
 
 from .base import AdapterError, DownloadArtifact, ExtractorAdapter, ProgressCallback, UrlContext
@@ -551,7 +552,13 @@ class YtDlpAdapter(ExtractorAdapter):
     def _exe(self) -> str:
         return find_binary(self._settings.ytdlp_bin) or self._settings.ytdlp_bin
 
-    def build_probe_argv(self, url: str, options: ProbeOptions) -> list[str]:
+    def build_probe_argv(
+        self,
+        url: str,
+        options: ProbeOptions,
+        *,
+        request_headers: dict[str, str] | None = None,
+    ) -> list[str]:
         argv = [
             self._exe(),
             "--ignore-config",
@@ -565,6 +572,12 @@ class YtDlpAdapter(ExtractorAdapter):
             "--playlist-end",
             str(options.playlist_start + min(options.max_items, self._settings.playlist_probe_page_size) - 1),
         ]
+        merged_headers = sanitize_request_headers(
+            {**(options.request_headers or {}), **(request_headers or {})},
+            strict=False,
+        )
+        for h_key, h_val in merged_headers.items():
+            argv.extend(["--add-headers", f"{h_key}:{h_val}"])
         if self._settings.egress_proxy_url:
             argv.extend(["--proxy", self._settings.egress_proxy_url])
         argv.extend(["--", url])
@@ -685,6 +698,12 @@ class YtDlpAdapter(ExtractorAdapter):
             elif plan.extract_thumbnail:
                 argv.append("--write-thumbnail")
 
+        merged_headers = sanitize_request_headers(
+            {**(plan.request_headers or {})},
+            strict=False,
+        )
+        for h_key, h_val in merged_headers.items():
+            argv.extend(["--add-headers", f"{h_key}:{h_val}"])
         if self._settings.egress_proxy_url:
             argv.extend(["--proxy", self._settings.egress_proxy_url])
         argv.extend(["--", url])
@@ -698,7 +717,7 @@ class YtDlpAdapter(ExtractorAdapter):
         cancel_token: CancellationToken | None = None,
     ) -> NormalizedMediaOutput:
         t0 = time.monotonic()
-        argv = self.build_probe_argv(ctx.url, options)
+        argv = self.build_probe_argv(ctx.url, options, request_headers=ctx.request_headers)
         try:
             res = await run_safe_subprocess(
                 argv,
@@ -741,7 +760,14 @@ class YtDlpAdapter(ExtractorAdapter):
         cancel_token: CancellationToken | None = None,
     ) -> DownloadArtifact:
         plan.output_dir.mkdir(parents=True, exist_ok=True)
-        argv = self.build_download_argv(ctx.url, plan, collection=ctx.is_collection)
+        effective_plan = (
+            plan.model_copy(
+                update={"request_headers": {**ctx.request_headers, **plan.request_headers}}
+            )
+            if ctx.request_headers
+            else plan
+        )
+        argv = self.build_download_argv(ctx.url, effective_plan, collection=ctx.is_collection)
 
         async def _on_line(line: str) -> None:
             if not progress_cb or not line.startswith(_PROGRESS_PREFIX):
